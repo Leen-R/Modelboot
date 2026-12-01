@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include "driver/gpio.h"
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -7,6 +8,8 @@
 #include "esp_now.h"
 #include "driver/ledc.h"
 #include "esp_mac.h"
+
+#include "bno085_uart.h"
 
 #define SERVO_PIN GPIO_NUM_4
 #define THROTTLE_PIN GPIO_NUM_5
@@ -81,6 +84,17 @@ extern "C" void app_main(void) {
     throttle_channel.hpoint         = 0;
     ledc_channel_config(&throttle_channel);
 
+    /////gyro
+    if (!bno085_uart_init()) {
+    printf("BNO085 init failed!\n");
+    return;
+    }
+
+    bno085_data_t imu;
+    ///////
+
+
+
     while (1) {
         // Map the -100 to 100 values to a 1000us to 2000us pulse
         uint32_t steering_pulse_us = 1500 + (target_steering * 5); 
@@ -102,5 +116,13 @@ extern "C" void app_main(void) {
         printf("-> S Pulse: %lu us | T Pulse: %lu us\n", steering_pulse_us, throttle_pulse_us);
 
         vTaskDelay(20 / portTICK_PERIOD_MS);
+
+        /////////gyro
+        if (bno085_uart_update(&imu)) {
+            printf("XYZ (deg): X=%7.2f Y=%7.2f Z=%7.2f | Accel (m/s^2): X=%6.2f Y=%6.2f Z=%6.2f\n",
+            imu.x, imu.y, imu.z, imu.ax, imu.ay, imu.az);
+        }
+
+
     }
 }
