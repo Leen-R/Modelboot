@@ -4,11 +4,12 @@
 
 #include "espnow.h"
 #include "bno085_uart.h"
+#include "my_ultrasoon.h"
 
 // Shared robot state accessed safely across all tasks
 typedef struct {
     bno085_data_t imu;
-    float distance_cm;      // Ready for ultrasonic sensor
+    ultrasonic_data_t ultrasonic;
     int16_t steering;
     int16_t throttle;
     bool rc_connected;
@@ -17,7 +18,7 @@ typedef struct {
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static robot_state_t s_robot_state = {};
 
-// Task 1: Gyro / IMU reader (keeps UART buffer drained so packets aren't dropped)
+// Task 1: Gyro / IMU (drains queued UART packets so only the freshest reading is kept)
 static void imu_task(void *arg) {
     bno085_data_t local_imu;
     while (1) {
@@ -32,39 +33,38 @@ static void imu_task(void *arg) {
     }
 }
 
-// Task 2: Future Ultrasonic reader (isolated so echo waits never block IMU or PWM)
+// Task 2: Ultrasonic sensors (reads Sensor 1, waits 50ms, reads Sensor 2)
 static void ultrasonic_task(void *arg) {
-    TickType_t last_wake = xTaskGetTickCount();
+    ultrasonic_data_t local_us;
     while (1) {
-        // TODO: Trigger ultrasonic & read distance via RMT or GPIO ISR + esp_timer
-        float measured_cm = 999.0f;
+        ultrasonic_sensors_update(&local_us);
 
         portENTER_CRITICAL(&s_state_mux);
-        s_robot_state.distance_cm = measured_cm;
+        s_robot_state.ultrasonic = local_us;
         portEXIT_CRITICAL(&s_state_mux);
 
-        // HC-SR04 needs >= 50-60ms between pings to avoid echo crosstalk
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(60));
+        vTaskDelay(pdMS_TO_TICKS(50)); // Brief pause before next pair of pings
     }
 }
 
-// Task 3: Actuator control loop (exact 50Hz cadence)
+// Task 3: Actuator control loop (fixed 50Hz)
 static void control_task(void *arg) {
     TickType_t last_wake = xTaskGetTickCount();
     while (1) {
         rc_state_t rc = espnow_get_state();
 
-        // Read latest sensor state if needed for safety/PID
         portENTER_CRITICAL(&s_state_mux);
-        float dist = s_robot_state.distance_cm;
+        ultrasonic_data_t us = s_robot_state.ultrasonic;
         portEXIT_CRITICAL(&s_state_mux);
 
-        int16_t throttle = rc.throttle;
         int16_t steering = rc.steering;
+        int16_t throttle = rc.throttle;
 
-        // Example future safety override using ultrasonic:
-        // if (dist < 25.0f && throttle > 0) throttle = 0;
-        (void)dist;
+        // Example collision stop using Sensor 1:
+        // if (us.sensor1_err == ESP_OK && us.sensor1_cm < 25.0f && throttle > 0) {
+        //     throttle = 0;
+        // }
+        (void)us;
 
         pwm_set_actuators(steering, throttle);
 
@@ -74,11 +74,11 @@ static void control_task(void *arg) {
         s_robot_state.rc_connected = rc.connected;
         portEXIT_CRITICAL(&s_state_mux);
 
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(20)); // Fixed 50Hz
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(20)); // 50Hz
     }
 }
 
-// Task 4: Low-priority telemetry print (keeps slow UART printf out of control loop)
+// Task 4: Serial telemetry print (20Hz so printing never slows down sensors/PWM)
 static void telemetry_task(void *arg) {
     TickType_t last_wake = xTaskGetTickCount();
     while (1) {
@@ -87,12 +87,24 @@ static void telemetry_task(void *arg) {
         snap = s_robot_state;
         portEXIT_CRITICAL(&s_state_mux);
 
-        printf("RC:%s | Steer:%4d | Throt:%4d | XYZ:%6.1f,%6.1f,%6.1f\n",
+        printf("RC:%s S:%4d T:%4d | XYZ:%6.1f,%6.1f,%6.1f | ",
                snap.rc_connected ? "OK" : "LOST",
                snap.steering, snap.throttle,
                snap.imu.x, snap.imu.y, snap.imu.z);
 
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(100)); // 10Hz logging
+        if (snap.ultrasonic.sensor1_err == ESP_OK) {
+            printf("US1:%6.1fcm ", snap.ultrasonic.sensor1_cm);
+        } else {
+            printf("US1:%s ", ultrasonic_err_to_str(snap.ultrasonic.sensor1_err));
+        }
+
+        if (snap.ultrasonic.sensor2_err == ESP_OK) {
+            printf("US2:%6.1fcm\n", snap.ultrasonic.sensor2_cm);
+        } else {
+            printf("US2:%s\n", ultrasonic_err_to_str(snap.ultrasonic.sensor2_err));
+        }
+
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(50)); // 20Hz
     }
 }
 
@@ -100,15 +112,15 @@ extern "C" void app_main(void) {
     vTaskDelay(pdMS_TO_TICKS(2000));
 
     espnow_and_pwm_init();
+    ultrasonic_sensors_init();
 
     if (!bno085_uart_init()) {
         printf("BNO085 init failed!\n");
         return;
     }
 
-    // Spawn concurrent tasks (higher number = higher priority)
     xTaskCreate(control_task,    "control",    4096, NULL, 5, NULL);
     xTaskCreate(imu_task,        "imu",        4096, NULL, 4, NULL);
-    xTaskCreate(ultrasonic_task, "ultrasonic", 2048, NULL, 3, NULL);
+    xTaskCreate(ultrasonic_task, "ultrasonic", 4096, NULL, 3, NULL);
     xTaskCreate(telemetry_task,  "telemetry",  4096, NULL, 1, NULL);
 }

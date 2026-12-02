@@ -12,8 +12,8 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 
-#define SERVO_PIN           GPIO_NUM_4
-#define THROTTLE_PIN        GPIO_NUM_5
+#define SERVO_PIN           GPIO_NUM_3
+#define THROTTLE_PIN        GPIO_NUM_10
 #define FAILSAFE_TIMEOUT_US 500000  // 500 ms without signal -> neutral failsafe
 
 typedef struct {
